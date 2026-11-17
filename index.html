@@ -254,6 +254,8 @@ body.accueil .corps{grid-template-columns:240px minmax(0,1fr) 320px}
 body.accueil .fiche{display:none}
 body.accueil .retour-liste{display:none}
 body.vue-large .leaflet-overlay-pane path.parcelle{display:none}
+/* 17/11 : contour pas encore lu au cadastre = forme invisible (plus de rectangle fictif) */
+.leaflet-overlay-pane path.parcelle.attente{display:none}
 body:not(.accueil) .accueil-tete{display:none}
 /* v0.37 : le retour reste toujours visible, en tête de la colonne, hors de la partie qui défile */
 .accueil-tete{padding:14px 14px 10px;border-bottom:1px solid var(--brume-trait);background:var(--brume-2)}
@@ -1286,7 +1288,9 @@ document.getElementById('basculeTheme').addEventListener('click', function (e) {
   var b = e.target.closest('button'); if (b) changerTheme(b.getAttribute('data-theme'));
 });
 
-/* ---------- Parcelles en carmin (polygones fictifs autour du point) ---------- */
+/* ---------- Parcelles en carmin ----------
+   17/11 : le quadrilatère autour du point ne sert plus qu'au cadrage ; il reste INVISIBLE tant que le contour réel
+   n'a pas été lu au cadastre (classe « attente »), et une pastille marque le site en attendant. */
 function contour(s) {
   var dy = 0.00055, dx = 0.0008, k = (s.id % 3) * 0.00012;
   return [[s.lat - dy, s.lng - dx + k], [s.lat - dy + k, s.lng + dx], [s.lat + dy, s.lng + dx - k], [s.lat + dy - k, s.lng - dx]];
@@ -1296,6 +1300,15 @@ var STYLE_ACTIF = { className: 'parcelle', color: '#4A061D', weight: 4, fillColo
 var STYLE_AERIEN = { className: 'parcelle', color: '#E0336B', weight: 3, fill: false };
 var STYLE_CADASTRE = { className: 'parcelle', color: '#A01040', weight: 3, fillColor: '#A01040', fillOpacity: 0.12 };
 var formes = { carte: [], aerienne: [], cadastre: [] };
+var contourLu = {};
+function marquerAttente(k, oui) {
+  [formes.carte[k], formes.aerienne[k], formes.cadastre[k]].forEach(function (f) {
+    if (!f) return;
+    f.options.className = oui ? 'parcelle attente' : 'parcelle';
+    var el = f.getElement ? f.getElement() : f._path;
+    if (el && el.classList) el.classList[oui ? 'add' : 'remove']('attente');
+  });
+}
 SITES.forEach(function (s) {
   var p = contour(s);
   var f = L.polygon(p, STYLE_NORMAL).addTo(carte);
@@ -1304,6 +1317,7 @@ SITES.forEach(function (s) {
   formes.carte.push(f);
   formes.aerienne.push(L.polygon(p, STYLE_AERIEN).addTo(aerienne));
   formes.cadastre.push(L.polygon(p, STYLE_CADASTRE).addTo(cadastre));
+  marquerAttente(s.id, true);
 });
 
 /* ---------- Pastilles : vue d'ensemble (carte de France). Une par commune en vue large, une par site en vue intermédiaire ---------- */
@@ -1322,9 +1336,11 @@ var CASE_GRAPPE = 60;
 function dessinerPastilles() {
   calquePastilles.clearLayers();
   var z = carte.getZoom();
-  if (z >= ZOOM_PARCELLES) return;
+  /* 17/11 : au niveau des parcelles, seuls les sites dont le contour n'est pas (encore) lu gardent une pastille */
+  var aMarquer = z >= ZOOM_PARCELLES ? SITES.filter(function (s) { return !contourLu[s.id]; }) : SITES;
+  if (!aMarquer.length) return;
   var cases = {};
-  SITES.forEach(function (s) {
+  aMarquer.forEach(function (s) {
     var p = carte.project([s.lat, s.lng], z), k = Math.floor(p.x / CASE_GRAPPE) + ':' + Math.floor(p.y / CASE_GRAPPE);
     (cases[k] = cases[k] || []).push(s);
   });
@@ -2032,6 +2048,7 @@ function tracerAnneaux(ctx, cad, anneaux) {
   anneaux.forEach(function (a) { a.forEach(function (p, i) { var q = versPixel(p[0], p[1], cad); i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]); }); ctx.closePath(); });
 }
 function tracerParcelle(ctx, cad, s, style) {
+  if (!contourLu[s.id]) return; /* 17/11 : jamais de contour fictif sur un plan */
   var anneaux = anneauxLeaflet(formes.carte[s.id].getLatLngs()).map(function (a) { return a.map(function (p) { return [p.lat, p.lng]; }); });
   tracerAnneaux(ctx, cad, anneaux);
   if (style.fond) { ctx.fillStyle = style.fond; ctx.fill('evenodd'); }
@@ -2767,39 +2784,109 @@ function ouvertureGoogle() {
 /* Si le point tombe sur la voirie (non cadastrée), on cherche la parcelle la plus proche en spirale (~25 à 60 m) */
 var DECALAGES = [[0, 0], [0.00022, 0], [-0.00022, 0], [0, 0.0003], [0, -0.0003], [0.00022, 0.0003], [-0.00022, -0.0003], [0.00022, -0.0003], [-0.00022, 0.0003],
   [0.00045, 0], [-0.00045, 0], [0, 0.0006], [0, -0.0006]];
+/* 17/11 : appels au cadastre avec délai maximal et nouveaux essais (le service public sature par moments) */
+function appelJson(url, delai) {
+  var ctl = window.AbortController ? new AbortController() : null;
+  var m = ctl ? setTimeout(function () { ctl.abort(); }, delai || 9000) : null;
+  return fetch(url, ctl ? { signal: ctl.signal } : undefined)
+    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(function (j) { if (m) clearTimeout(m); return j; }, function (e) { if (m) clearTimeout(m); throw e; });
+}
+function avecEssais(fn, n, pause) {
+  return fn().catch(function (e) { if (n <= 1) throw e; return attendre(pause).then(function () { return avecEssais(fn, n - 1, pause * 2); }); });
+}
 function demanderParcelle(lng, lat) {
   var geom = encodeURIComponent(JSON.stringify({ type: 'Point', coordinates: [lng, lat] }));
-  return fetch('https://apicarto.ign.fr/api/cadastre/parcelle?geom=' + geom)
-    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+  return avecEssais(function () { return appelJson('https://apicarto.ign.fr/api/cadastre/parcelle?geom=' + geom); }, 3, 1200)
     .then(function (g) { return (g.features && g.features[0]) || null; });
 }
-function lireParcelle(s) {
-  if (!window.fetch) return Promise.resolve();
+/* Références cadastrales saisies dans ARGOSAdmin (« Section AB n° 123, 124 », « AL 4 », « ZD 12 et 13 ») → liste de parcelles
+   (même découpage que le contrôle cadastral du serveur) */
+function parcellesDepuisTexte(texteRefs) {
+  var mots = String(texteRefs || '').toUpperCase().replace(/N[°º]/g, ' ').replace(/[,;\/()]/g, ' ').split(/\s+/).filter(Boolean);
+  var bruit = { SECTION: 1, SECTIONS: 1, PARCELLE: 1, PARCELLES: 1, ET: 1, DE: 1, DU: 1, DES: 1, LA: 1, LE: 1, LES: 1, A: 1, AU: 1, LIEUDIT: 1, 'LIEU-DIT': 1, CADASTRE: 1, CADASTREE: 1, CADASTREES: 1 };
+  var out = [], vues = {}, section = null, prec = '';
+  mots.forEach(function (mot) {
+    var m;
+    if (prec === 'SECTION' && /^[0-9]?[A-Z]{1,2}$/.test(mot)) { section = mot; prec = mot; return; }
+    prec = mot;
+    if (bruit[mot]) return;
+    if ((m = mot.match(/^([0-9]?[A-Z]{1,2})(\d{1,4})$/))) { section = m[1]; }
+    else if (/^[0-9]?[A-Z]{1,2}$/.test(mot)) { section = mot; return; }
+    else if ((m = mot.match(/^(\d{1,4})$/)) && section) { m = [mot, section, m[1]]; }
+    else return;
+    var cle = m[1] + ' ' + String(parseInt(m[2], 10));
+    if (!vues[cle]) { vues[cle] = 1; out.push({ section: m[1], numero: String(parseInt(m[2], 10)) }); }
+  });
+  return out;
+}
+function inseeDuSite(s) {
+  if (s.insee) return Promise.resolve(s.insee);
+  return avecEssais(function () { return appelJson('https://geo.api.gouv.fr/communes?lat=' + s.lat + '&lon=' + s.lng + '&fields=code&format=json'); }, 2, 1000)
+    .then(function (l) { s.insee = (l && l[0] && l[0].code) || null; return s.insee; });
+}
+/* 1re voie : les parcelles désignées par les références du site. Rend null si le site n'a pas de référence lisible
+   ou si aucune n'est trouvée au cadastre ; échoue (rejet) si le cadastre ne répond pas. */
+function lireParReferences(s) {
+  var refs = parcellesDepuisTexte(s.cadastreTexte).slice(0, 40);
+  if (!refs.length) return Promise.resolve(null);
+  return inseeDuSite(s).then(function (insee) {
+    if (!insee) return null;
+    var trouvees = [];
+    return refs.reduce(function (p, r) {
+      return p.then(function () {
+        var sec = r.section.length >= 2 ? r.section : '0' + r.section, num = ('0000' + r.numero).slice(-4);
+        return avecEssais(function () { return appelJson('https://apicarto.ign.fr/api/cadastre/parcelle?code_insee=' + insee + '&section=' + sec + '&numero=' + num); }, 3, 1200)
+          .then(function (g) { if (g.features && g.features[0]) trouvees.push(g.features[0]); return attendre(120); });
+      });
+    }, Promise.resolve()).then(function () { return trouvees.length ? trouvees : null; });
+  });
+}
+/* 2e voie, en secours : la parcelle sous le point de l'adresse, ou la plus proche en spirale */
+function lireParPoint(s) {
   var i = 0;
   function essai() {
     if (i >= DECALAGES.length) return Promise.reject(new Error('aucune parcelle'));
     var d = DECALAGES[i++];
     return demanderParcelle(s.lng + d[1], s.lat + d[0]).then(function (f) { return f || essai(); });
   }
-  return essai()
-    .then(function (f) {
-      var pr = f.properties || {};
-      s.parcelles = [(pr.section || '') + ' ' + String(pr.numero || '').replace(/^0+/, '')];
-      /* v0.62 : références complètes, pour l'appel à PAINT */
-      s.cad = { insee: pr.code_insee || ((pr.code_dep || '') + (pr.code_com || '')), nomCommune: pr.nom_com || s.commune,
-        prefixe: pr.com_abs || '000', section: pr.section || '', numero: String(pr.numero || ''), contenance: pr.contenance || null };
-      if (pr.contenance) s.surface = Number(pr.contenance).toLocaleString('fr-FR') + ' m²';
-      var anneaux = f.geometry.type === 'MultiPolygon' ? f.geometry.coordinates : [f.geometry.coordinates];
-      var ll = anneaux.map(function (poly) { return poly.map(function (an) { return an.map(function (c) { return [c[1], c[0]]; }); }); });
-      formes.carte[s.id].setLatLngs(ll);
-      formes.aerienne[s.id].setLatLngs(ll);
-      formes.cadastre[s.id].setLatLngs(ll);
-      var c = formes.carte[s.id].getBounds().getCenter();
-      s.lat = c.lat; s.lng = c.lng;
-      clearTimeout(window.minuteurPastilles); window.minuteurPastilles = setTimeout(dessinerPastilles, 300);
+  return essai().then(function (f) { return [f]; });
+}
+function poserContour(s, fs) {
+  var pr = fs[0].properties || {};
+  s.parcelles = fs.map(function (f) { var q = f.properties || {}; return (q.section || '') + ' ' + String(q.numero || '').replace(/^0+/, ''); });
+  /* v0.62 : références complètes de la première parcelle */
+  s.cad = { insee: pr.code_insee || ((pr.code_dep || '') + (pr.code_com || '')), nomCommune: pr.nom_com || s.commune,
+    prefixe: pr.com_abs || '000', section: pr.section || '', numero: String(pr.numero || ''), contenance: pr.contenance || null };
+  var total = 0; fs.forEach(function (f) { total += Number((f.properties || {}).contenance) || 0; });
+  if (total) s.surface = total.toLocaleString('fr-FR') + ' m²';
+  var ll = [];
+  fs.forEach(function (f) {
+    var polys = f.geometry.type === 'MultiPolygon' ? f.geometry.coordinates : [f.geometry.coordinates];
+    polys.forEach(function (poly) { ll.push(poly.map(function (an) { return an.map(function (c) { return [c[1], c[0]]; }); })); });
+  });
+  formes.carte[s.id].setLatLngs(ll);
+  formes.aerienne[s.id].setLatLngs(ll);
+  formes.cadastre[s.id].setLatLngs(ll);
+  contourLu[s.id] = true; marquerAttente(s.id, false);
+  var c = formes.carte[s.id].getBounds().getCenter();
+  s.lat = c.lat; s.lng = c.lng;
+  clearTimeout(window.minuteurPastilles); window.minuteurPastilles = setTimeout(dessinerPastilles, 300);
+}
+/* Lecture d'un site : références d'abord, point de l'adresse en secours. Si le cadastre ne répond pas, deux nouvelles
+   tentatives d'ensemble, 15 s puis 45 s plus tard ; d'ici là le site garde sa pastille, sans rectangle fictif. */
+function lireParcelle(s, tour) {
+  if (!window.fetch) return Promise.resolve();
+  tour = tour || 0;
+  var lu = false;
+  return lireParReferences(s)
+    .then(function (fs) { return fs || lireParPoint(s); })
+    .then(function (fs) { poserContour(s, fs); lu = true; })
+    .catch(function () {
+      if (tour < 2) { setTimeout(function () { lireParcelle(s, tour + 1); }, tour ? 45000 : 15000); return; }
+      if (!s.parcelles) { s.parcelles = ['non lue']; if (!s.surface) s.surface = '—'; }
     })
-    .catch(function () { if (!s.parcelles) { s.parcelles = ['non lue']; s.surface = '—'; } })
-    .then(function () { if (courant === s.id) afficherFiche(s); return lireZonage(s); });
+    .then(function () { if (courant === s.id) afficherFiche(s); if (lu || tour === 0) return lireZonage(s); });
 }
 function attendre(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 function lireZonage(s, essai) {
