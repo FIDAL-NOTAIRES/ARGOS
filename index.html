@@ -364,6 +364,10 @@ body.entree .fiche,body.entree .accueil-tete{animation:entreeCote .7s 1.05s ease
 #ouv3d.pret .ouv3d-voile{opacity:0}
 #ouv3d .ouv3d-capte{position:absolute;inset:0;z-index:3;cursor:pointer}
 #ouv3d .passer{z-index:4}
+/* 04/12 : film d'ouverture (déposé dans ARGOSAdmin) — même couche que l'ouverture 3D, « Passer » visible après quelques secondes */
+#ouv3d video.ouv3d-film{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:var(--nuit)}
+#ouv3d .passer.cache{opacity:0;pointer-events:none}
+#ouv3d .passer{transition:opacity .6s ease}
 @media (max-width:1100px){
   body{overflow:auto}
   .corps{display:flex;flex-direction:column;height:auto}
@@ -649,6 +653,7 @@ body.entree .fiche,body.entree .accueil-tete{animation:entreeCote .7s 1.05s ease
 
   /* ---------- 1. Connexion sur ordinateur (ou téléphone inconnu) ---------- */
   function ecranConnexion(message) {
+    try { sessionStorage.removeItem('argos-intro'); } catch (e) {}   /* 04/12 : le film se rejoue à chaque connexion */
     carte('<h2>Se connecter</h2>' +
       '<label for="acCourriel">Courriel</label><input type="email" id="acCourriel" autocomplete="username" inputmode="email">' +
       '<label for="acMdp">Mot de passe</label><input type="password" id="acMdp" autocomplete="current-password">' +
@@ -836,7 +841,7 @@ body.entree .fiche,body.entree .accueil-tete{animation:entreeCote .7s 1.05s ease
       b.onclick = function () {
         m.hidden = true;
         var k = b.getAttribute('data-m');
-        if (k === 'sortir') api('deconnexion').then(function () { location.hash = ''; location.reload(); });
+        if (k === 'sortir') api('deconnexion').then(function () { try { sessionStorage.removeItem('argos-intro'); } catch (e) {} location.hash = ''; location.reload(); });
         else if (k === 'equipe') ecranEquipe();
         else { carte('<h2>Ajouter mon téléphone</h2><div id="acZoneQr"></div><button class="ac-btn second" id="acRetour">Fermer</button>'); afficherQr(document.getElementById('acZoneQr')); document.getElementById('acRetour').onclick = function () { ac.hidden = true; }; }
       };
@@ -872,6 +877,7 @@ body.entree .fiche,body.entree .accueil-tete{animation:entreeCote .7s 1.05s ease
     api('etat', null, 'GET').then(function (e) {
       ETAT = e;
       window.ARGOS_CLE3D = e.carte3d || null;
+      window.ARGOS_FILM = e.film || null;   /* 04/12 : film d'ouverture (client ou défaut) */
       if (!e.utilisateur) { ecranConnexion(); return; }
       return api('sites', null, 'GET').then(function (d) {
         var manque = d.sites.filter(function (s) { return !(s.lat && s.lng); });
@@ -2592,6 +2598,66 @@ function ouvertureGoogle() {
   return true;
 }
 
+/* ---------- 04/12 : FILM D'OUVERTURE (tranché les 06 et 07/11) ----------
+   Film du client déposé dans ARGOSAdmin, sinon film par défaut (Concorde, Champs-Élysées, Arc de Triomphe).
+   Joué à chaque connexion, sur ordinateur comme sur téléphone, en plein écran et sans le son. Fond bleu FIDAL pendant
+   le chargement (le film démarre sur ce même bleu) ; « Passer » apparaît après quelques secondes ; un clic n'importe où
+   arrête le film. À la fin : fondu vers la carte, puis l'en-tête et les colonnes entrent l'une après l'autre.
+   Film absent ou illisible : repli sur l'ouverture 3D en direct (puis l'ancienne ouverture). */
+var OUVFILM = {
+  passerApres: 3000,   /* « Passer » apparaît après ce délai (ms) */
+  attenteMaxi: 8000,   /* chargement trop long : on renonce au film (ms) */
+  titreMini: 1200      /* le fond FIDAL reste au moins ce temps (ms) */
+};
+function ouvertureFilm(repli) {
+  var f = window.ARGOS_FILM;
+  if (!f || !document.getElementById('zoneCarte')) return false;
+  var couche = document.createElement('div');
+  couche.id = 'ouv3d';
+  couche.innerHTML = '<video class="ouv3d-film" muted playsinline preload="auto" disablepictureinpicture></video>' +
+    '<div class="ouv3d-voile"><div class="ouv3d-nom">ARGOS</div><div class="ouv3d-trait"></div><div class="ouv3d-sous">FIDAL Notaires</div></div>' +
+    '<div class="ouv3d-capte" title="Passer"></div><button type="button" class="passer cache">Passer</button>';
+  document.body.appendChild(couche);
+  var video = couche.querySelector('video'), bouton = couche.querySelector('.passer');
+  var fini = false, parti = false, minuteurs = [], debut = Date.now();
+  function plus(fn, ms) { minuteurs.push(setTimeout(fn, ms)); }
+  function arreter() { fini = true; minuteurs.forEach(clearTimeout); try { video.pause(); } catch (e) {} }
+  function finir(vite) {
+    if (fini) return; arreter();
+    if (courant === null && SITES.length) cadrerEnsemble(false);
+    document.body.classList.add('entree');
+    couche.classList.add('part');
+    setTimeout(function () { couche.remove(); }, vite ? 600 : 1300);
+    setTimeout(function () { document.body.classList.remove('entree'); }, 2600);
+  }
+  /* échec avant le départ du film : on retire la couche et on passe au repli */
+  function abandonner() {
+    if (fini) return; arreter();
+    couche.remove();
+    if (repli) repli();
+  }
+  function partir() {
+    if (parti || fini) return; parti = true;
+    var essai = video.play();
+    var lance = function () { couche.classList.add('pret'); plus(function () { bouton.classList.remove('cache'); }, OUVFILM.passerApres); };
+    if (essai && essai.then) essai.then(lance).catch(abandonner); else lance();
+  }
+  bouton.addEventListener('click', function () { finir(true); });
+  couche.querySelector('.ouv3d-capte').addEventListener('click', function () { if (parti) finir(true); });
+  video.addEventListener('ended', function () { finir(false); });
+  video.addEventListener('error', function () { if (!parti) abandonner(); else finir(true); });
+  video.addEventListener('canplaythrough', function () { plus(partir, Math.max(0, OUVFILM.titreMini - (Date.now() - debut))); }, { once: true });
+  /* chargement lent (ou téléphone qui ne précharge pas) : on lance quand même ; si la lecture ne démarre pas, repli */
+  plus(function () { if (!parti && video.readyState >= 2) partir(); }, OUVFILM.attenteMaxi / 2);
+  plus(function () {
+    if (!parti) partir();
+    plus(function () { if (!fini && !couche.classList.contains('pret')) abandonner(); }, 4000);
+  }, OUVFILM.attenteMaxi);
+  video.src = '/api/argos?action=film&v=' + encodeURIComponent(f.version || 0) + '&s=' + encodeURIComponent(f.source || '');
+  video.load();
+  return true;
+}
+
 /* ---------- Ouverture : descente de drone sur la vue aérienne, parcelles allumées, puis le nom (une fois par session) ---------- */
 (function () {
   var intro = document.getElementById('intro');
@@ -2599,6 +2665,8 @@ function ouvertureGoogle() {
   try { dejaVue = sessionStorage.getItem('argos-intro') === '1'; sessionStorage.setItem('argos-intro', '1'); } catch (e) {}
   var calme = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   if (dejaVue || calme) { intro.remove(); return; }
+  /* 04/12 : le film déposé (client ou défaut) passe en premier ; s'il manque ou ne se charge pas, ouverture 3D en direct */
+  if (ouvertureFilm(function () { ouvertureGoogle(); })) { intro.remove(); return; }
   /* 06/11 : avec une clé Google, l'ouverture se joue en 3D en plein écran ; l'ancienne ouverture reste le repli */
   if (ouvertureGoogle()) { intro.remove(); return; }
   var fini = false, minuteurs = [];
