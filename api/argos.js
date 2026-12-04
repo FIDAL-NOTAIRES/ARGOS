@@ -121,6 +121,46 @@ async function relayer(req, res, bucket, cle, nomFichier) {
   if (!amont.body) return res.end();
   await new Promise((ok, ko) => { const flux = Readable.fromWeb(amont.body); flux.on("error", ko); res.on("close", ok); res.on("error", ko); flux.pipe(res).on("finish", ok); });
 }
+// 04/12 : film d'ouverture — celui du client s'il en a un, sinon le film par défaut (déposés dans ARGOSAdmin).
+// Colonnes et table créées par ARGOSAdmin au premier dépôt : tant qu'elles n'existent pas, aucun film (ouverture actuelle).
+async function filmCourant(sql, client) {
+  try {
+    const c = await sql`SELECT film_cle, film_bucket, film_type, film_depose_le FROM argos_client WHERE id = ${client.id}`;
+    if (c.length && c[0].film_cle) return { source: "client", cle: c[0].film_cle, bucket: c[0].film_bucket, type: c[0].film_type, depose_le: c[0].film_depose_le };
+  } catch (e) { /* colonnes absentes : pas encore de film déposé */ }
+  try {
+    const r = await sql`SELECT valeur FROM argos_reglage WHERE cle = 'film_defaut'`;
+    const v = r.length ? r[0].valeur : null;
+    if (v && v.cle) return { source: "defaut", cle: v.cle, bucket: v.bucket, type: v.type, depose_le: v.depose_le };
+  } catch (e) { /* table absente */ }
+  return null;
+}
+// Relais du film par tranches : chaque réponse reste sous la limite de taille des fonctions Vercel (4,5 Mo)
+const TRANCHE_FILM = 4 * 1024 * 1024 - 64 * 1024;
+async function relayerFilm(req, res, f) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || "").trim());
+  let debut = m && m[1] !== "" ? parseInt(m[1], 10) : 0;
+  let fin = m && m[2] !== "" ? parseInt(m[2], 10) : debut + TRANCHE_FILM - 1;
+  if (m && m[1] === "" && m[2] !== "") { debut = 0; fin = TRANCHE_FILM - 1; }   // « les n derniers octets » : on sert le début, le lecteur s'adapte
+  fin = Math.min(fin, debut + TRANCHE_FILM - 1);
+  const amont = await fetch(adresseLecture(f.bucket, f.cle, 60), { headers: { Range: `bytes=${debut}-${fin}` } });
+  if (amont.status === 416) { res.statusCode = 416; return res.end(); }
+  if (!amont.ok && amont.status !== 206) {
+    console.error("[argos] film", amont.status, await amont.text().catch(() => ""));
+    res.statusCode = 502; res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    return res.end("Film momentanément indisponible.");
+  }
+  const corps = Buffer.from(await amont.arrayBuffer());
+  res.statusCode = 206;
+  res.setHeader("Content-Type", f.type || amont.headers.get("content-type") || "video/mp4");
+  res.setHeader("Accept-Ranges", "bytes");
+  res.setHeader("Content-Length", corps.length);
+  const plage = amont.headers.get("content-range");
+  res.setHeader("Content-Range", plage || `bytes ${debut}-${debut + corps.length - 1}/${debut + corps.length}`);
+  // l'adresse porte la version du film (?v=) : le navigateur peut le garder une semaine et ne le recharge qu'au changement
+  res.setHeader("Cache-Control", "private, max-age=604800");
+  res.end(corps);
+}
 // Références cadastrales saisies librement dans ARGOSAdmin (« Section AB n° 123, 124 », « AL 4 », « ZD 12 et 13 ») → liste de parcelles
 function parcellesDepuisTexte(texteRefs) {
   const mots = String(texteRefs || "").toUpperCase().replace(/N[°º]/g, " ").replace(/[,;/()]/g, " ").split(/\s+/).filter(Boolean);
@@ -281,7 +321,18 @@ const actions = {
       telephone: estTelephone(req.headers["user-agent"]),
       // 06/11 : clé des cartes 3D Google pour l'ouverture du portail, remise au seul utilisateur connecté (variable GOOGLE_MAPS_CLE)
       carte3d: u && process.env.GOOGLE_MAPS_CLE ? process.env.GOOGLE_MAPS_CLE : null,
+      // 04/12 : film d'ouverture (celui du client, sinon le film par défaut), remis au seul utilisateur connecté
+      film: u ? await filmCourant(sql, client).then((f) => f ? { source: f.source, version: new Date(f.depose_le).getTime() || 0 } : null) : null,
     };
+  },
+
+  // 04/12 : le film d'ouverture, servi par le portail lui-même par tranches de 4 Mo (le lecteur vidéo demande la suite)
+  async film(sql, p, req, res, client) {
+    const u = await sessionCourante(sql, req, client);
+    if (!u) { res.statusCode = 401; res.setHeader("Content-Type", "text/plain; charset=utf-8"); return res.end("Session expirée."); }
+    const f = await filmCourant(sql, client);
+    if (!f) { res.statusCode = 404; res.setHeader("Content-Type", "text/plain; charset=utf-8"); return res.end("Aucun film."); }
+    return relayerFilm(req, res, f);
   },
 
   async activation_lire(sql, p, req, res, client) {
